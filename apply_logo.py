@@ -586,10 +586,13 @@ def _detect_lid_surface_z(assembly_path, model_path):
 
     surface_z = min_z + comp_z
     half_h = PART_HEIGHT / 2
-    transform_z = surface_z + half_h
+    # Nudge logo 0.01mm outside lid surface so logo face wins z-buffer.
+    # 0.01mm is below print resolution — effectively coplanar.
+    z_nudge = 0.01
+    transform_z = surface_z + half_h - z_nudge
     print(f"  Lid mesh min Z: {min_z:.4f}, component offset Z: {comp_z:.4f}")
     print(f"  Lid surface assembly Z: {surface_z:.4f}")
-    print(f"  Logo transform Z: {transform_z:.4f} (bottom at surface, top {PART_HEIGHT}mm into lid)")
+    print(f"  Logo transform Z: {transform_z:.4f} (bottom face {z_nudge}mm outside lid)")
     return transform_z
 
 
@@ -649,16 +652,18 @@ def add_parts_to_config(config_path, parts):
         content = f.read()
     insert_point = content.find("</object>")
     new_lines = ""
-    for part_id, name, extruder, face_count in parts:
+    for part_id, name, extruder, face_count, tx, ty, tz in parts:
+        # 4x4 row-major matrix matching the component transform
+        matrix = f"1 0 0 {tx} 0 1 0 {ty} 0 0 1 {tz} 0 0 0 1"
         new_lines += f"""    <part id="{part_id}" subtype="normal_part">
       <metadata key="name" value="{name}"/>
-      <metadata key="matrix" value="1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1"/>
+      <metadata key="matrix" value="{matrix}"/>
       <metadata key="source_file" value=""/>
       <metadata key="source_object_id" value="0"/>
       <metadata key="source_volume_id" value="0"/>
-      <metadata key="source_offset_x" value="0"/>
-      <metadata key="source_offset_y" value="0"/>
-      <metadata key="source_offset_z" value="0"/>
+      <metadata key="source_offset_x" value="{tx}"/>
+      <metadata key="source_offset_y" value="{ty}"/>
+      <metadata key="source_offset_z" value="{tz}"/>
       <metadata key="extruder" value="{extruder}"/>
       <mesh_stat face_count="{face_count}" edges_fixed="0" degenerate_facets="0" facets_removed="0" facets_reversed="0" backwards_edges="0"/>
     </part>
@@ -752,7 +757,7 @@ def main():
 
         transform = f"1 0 0 0 1 0 0 0 1 {cx} {cy} {logo_transform_z}"
         components.append((obj_id, obj_uuid, transform))
-        parts.append((obj_id, name, extruder, len(tris)))
+        parts.append((obj_id, name, extruder, len(tris), cx, cy, logo_transform_z))
 
     print("Adding new objects to 3MF...")
     add_objects_to_model(model_path, object_xmls)
