@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.pyc
+*.egg-info/
+venv/
+.venv/
+
+# Generated/temp files
+*_tmp_masks/
+*.tmp.svg
+
+# 3D models
+*.3mf
+*.stl
+*.obj
+
+# Images
+*.jpg
+*.jpeg
+*.png
+*.svg
+*.bmp
+*.gif
+*.tiff
+
+# OS
+.DS_Store
