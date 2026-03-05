@@ -6,11 +6,11 @@ thin 3D mesh, and injected as a separate component in the 3MF. The slicer
 resolves overlapping parts to produce clean multi-color output.
 
 Usage:
-    python apply_logo.py
+    python apply_logo.py <logo_image> [options]
 """
 
+import argparse
 import datetime
-import math
 import re
 import shutil
 import subprocess
@@ -22,28 +22,11 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-# ── Configuration ──────────────────────────────────────────────────────────
-
-INPUT_3MF = "base lid nologo.3mf"
-_TIMESTAMP = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-OUTPUT_3MF = f"fluxx_box_top_{_TIMESTAMP}.3mf"
-LOGO_IMAGE = "fluxxlogo.jpg"
+# ── Configuration (defaults — overridden by CLI args) ─────────────────────
 
 PART_HEIGHT = 0.4  # mm total height, centered at Z=0 → [-0.2, +0.2]
-BG_LUMINANCE_THRESHOLD = 40
-
-LOGO_COLORS = [
-    ("F Magenta", (160, 45, 120), 0.10, 0.20),
-    ("L Green", (130, 165, 45), 0.25, 0.15),
-    ("U Blue", (10, 125, 185), 0.40, 0.20),
-    ("X Orange", (180, 105, 45), 0.60, 0.20),
-    ("X Yellow", (195, 190, 55), 0.85, 0.25),
-]
-
-SPATIAL_WEIGHT = 5000
 
 # Logo placement area on lid (in lid object local coords)
-# These define where the logo can be placed — fit to aspect ratio within this box
 LID_SURFACE_X_RANGE = (-43.0, 43.0)
 LID_SURFACE_Y_RANGE = (-33.0, 32.0)
 
@@ -54,9 +37,6 @@ LID_SURFACE_Y_RANGE = (-33.0, 32.0)
 
 LOGO_EXTRUDER_START = 2
 NEW_OBJECT_ID_START = 2
-
-# Resolution: pixels per mm for the color mask (higher = more detail, more triangles)
-TRACE_RESOLUTION = 3  # pixels per mm
 
 
 # ── SVG Path Parsing ──────────────────────────────────────────────────────
@@ -237,59 +217,28 @@ def _point_in_triangle(px, py, ax, ay, bx, by, cx, cy):
     return not (has_neg and has_pos)
 
 
-def triangulate_polygon(outer, holes=None):
+def triangulate_polygon(ring_in):
     """
-    Ear-clipping triangulation of a polygon with optional holes.
+    Ear-clipping triangulation of a simple polygon.
 
-    Returns list of (i, j, k) index triples into the combined vertex list.
-    Uses even-odd fill rule: treats all rings from potrace as defining the shape.
+    Returns list of (i, j, k) index triples into the vertex list.
     """
-    if holes:
-        # Merge holes into outer ring using bridge edges
-        ring = list(outer)
-        orig_indices = list(range(len(outer)))
-
-        for hole in holes:
-            # Ensure hole is CW (opposite of outer)
-            if _signed_area(hole) > 0:
-                hole = hole[::-1]
-
-            # Find rightmost point of hole
-            hr_idx = max(range(len(hole)), key=lambda i: hole[i][0])
-            hx, hy = hole[hr_idx]
-
-            # Find closest visible point on outer ring
-            best_dist = float("inf")
-            best_idx = 0
-            for i in range(len(ring)):
-                rx, ry = ring[i]
-                d = (rx - hx) ** 2 + (ry - hy) ** 2
-                if d < best_dist:
-                    best_dist = d
-                    best_idx = i
-
-            # Create bridge: insert hole into ring at best_idx
-            hole_ordered = hole[hr_idx:] + hole[:hr_idx] + [hole[hr_idx]]
-            bridge = [ring[best_idx]] + hole_ordered + [ring[best_idx]]
-
-            new_ring = ring[: best_idx + 1] + hole_ordered + [ring[best_idx]] + ring[best_idx + 1:]
-            ring = new_ring
-            # Rebuild index mapping (not needed for simple triangulation)
-    else:
-        ring = list(outer)
+    ring = list(ring_in)
 
     # Ensure CCW
     if _signed_area(ring) < 0:
         ring = ring[::-1]
 
-    # Ear clipping
+    # Ear clipping — rotate start position to avoid fan pattern
     indices = list(range(len(ring)))
     tris = []
+    start = 0
 
     while len(indices) > 2:
         n = len(indices)
         ear_found = False
-        for i in range(n):
+        for offset in range(n):
+            i = (start + offset) % n
             prev_i = indices[(i - 1) % n]
             curr_i = indices[i]
             next_i = indices[(i + 1) % n]
@@ -300,7 +249,7 @@ def triangulate_polygon(outer, holes=None):
 
             # Check if this is a convex vertex (ear tip)
             cross = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
-            if cross <= 0:
+            if cross <= 1e-10:
                 continue
 
             # Check no other vertex is inside this triangle
@@ -317,6 +266,7 @@ def triangulate_polygon(outer, holes=None):
             if is_ear:
                 tris.append((prev_i, curr_i, next_i))
                 indices.pop(i)
+                start = i % max(len(indices), 1)
                 ear_found = True
                 break
 
@@ -330,8 +280,8 @@ def triangulate_rings_evenodd(rings):
     """
     Triangulate a set of rings using even-odd fill rule.
 
-    Potrace outputs paths where outer boundaries are CCW and holes are CW.
-    We classify rings by signed area and pair holes with their containing outers.
+    Each ring (outer or hole) is triangulated independently. Overlapping meshes
+    from different colors are resolved by the slicer — higher extruder IDs win.
     """
     if not rings:
         return [], []
@@ -351,31 +301,11 @@ def triangulate_rings_evenodd(rings):
     if not cleaned:
         return [], []
 
-    # Potrace with scale(0.1, -0.1) flips Y, so outers come out CW (negative area)
-    # and holes come out CCW (positive area). We classify by absolute area and
-    # treat all rings as independent outers for even-odd fill.
-    # The ear clipper normalizes winding before triangulating.
-    outers = []
-    holes = []
-    for ring in cleaned:
-        sa = _signed_area(ring)
-        if sa < 0:
-            # CW = outer in potrace's flipped coords
-            outers.append(ring)
-        else:
-            # CCW = hole in potrace's flipped coords
-            holes.append(ring)
-
-    if not outers:
-        return [], []
-
     all_verts = []
     all_tris = []
 
-    for outer in outers:
-        # Find holes contained in this outer (simple: check if first point is inside)
-        # For now, triangulate each outer independently (holes handled by even-odd in potrace)
-        tris, ring_pts = triangulate_polygon(outer)
+    for ring in cleaned:
+        tris, ring_pts = triangulate_polygon(ring)
         offset = len(all_verts)
         all_verts.extend(ring_pts)
         for a, b, c in tris:
@@ -442,9 +372,79 @@ def extrude_polygon_mesh(verts_2d, tris_2d, half_h):
 # ── Logo Processing ───────────────────────────────────────────────────────
 
 
-def extract_color_masks(logo_path, target_w_mm, target_h_mm, resolution):
-    """Segment logo into per-color binary masks."""
-    im = Image.open(logo_path).convert("RGB")
+def _kmeans(pixels, k, max_iter=20):
+    """Simple k-means on Nx3 array of RGB pixels."""
+    rng = np.random.default_rng(42)
+    idx = rng.choice(len(pixels), k, replace=False)
+    centers = pixels[idx].astype(float)
+    for _ in range(max_iter):
+        dists = np.sum((pixels[:, None] - centers[None]) ** 2, axis=2)
+        labels = np.argmin(dists, axis=1)
+        for i in range(k):
+            mask = labels == i
+            if mask.any():
+                centers[i] = pixels[mask].mean(axis=0)
+    return centers, labels
+
+
+def _parse_bg_color(bg_color_str):
+    """Parse background color string into RGB tuple or keyword."""
+    s = bg_color_str.strip().lower()
+    if s == "black":
+        return "black"
+    if s == "white":
+        return "white"
+    if s.startswith("#") and len(s) == 7:
+        return (int(s[1:3], 16), int(s[3:5], 16), int(s[5:7], 16))
+    raise ValueError(f"Unsupported --bg-color: {bg_color_str!r} (use 'black', 'white', or '#RRGGBB')")
+
+
+def _flood_fill_bg(matches_bg, grid_h, grid_w):
+    """Flood-fill from image edges to find background pixels.
+
+    Only pixels connected to the border that match the bg color are background.
+    Interior pixels of the same color are kept as foreground.
+    """
+    from collections import deque
+
+    is_bg = np.zeros((grid_h, grid_w), dtype=bool)
+    queue = deque()
+
+    # Seed with all border pixels that match bg color
+    for y in range(grid_h):
+        for x in (0, grid_w - 1):
+            if matches_bg[y, x] and not is_bg[y, x]:
+                is_bg[y, x] = True
+                queue.append((y, x))
+    for x in range(grid_w):
+        for y in (0, grid_h - 1):
+            if matches_bg[y, x] and not is_bg[y, x]:
+                is_bg[y, x] = True
+                queue.append((y, x))
+
+    # BFS flood fill
+    while queue:
+        cy, cx = queue.popleft()
+        for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+            ny, nx = cy + dy, cx + dx
+            if 0 <= ny < grid_h and 0 <= nx < grid_w and not is_bg[ny, nx] and matches_bg[ny, nx]:
+                is_bg[ny, nx] = True
+                queue.append((ny, nx))
+
+    return is_bg
+
+
+def extract_color_masks(logo_path, target_w_mm, target_h_mm, resolution,
+                        max_colors, bg_color, bg_threshold):
+    """Segment logo into per-color binary masks using automatic color detection."""
+    im_orig = Image.open(logo_path)
+    # Check if image actually uses transparency (not just has an alpha channel)
+    has_alpha = False
+    if im_orig.mode in ("RGBA", "LA", "PA"):
+        alpha_arr = np.array(im_orig.split()[-1])
+        if (alpha_arr < 255).any():
+            has_alpha = True
+    im = im_orig.convert("RGB")
 
     logo_aspect = im.width / im.height
     if logo_aspect > target_w_mm / target_h_mm:
@@ -460,89 +460,95 @@ def extract_color_masks(logo_path, target_w_mm, target_h_mm, resolution):
     im_resized = im.resize((grid_w, grid_h), Image.LANCZOS)
     arr = np.array(im_resized).astype(float)
 
-    lum = 0.2126 * arr[:, :, 0] + 0.7152 * arr[:, :, 1] + 0.0722 * arr[:, :, 2]
-    is_bg = lum <= BG_LUMINANCE_THRESHOLD
+    if has_alpha:
+        # Use alpha channel for background detection
+        alpha = np.array(im_orig.convert("RGBA").resize((grid_w, grid_h), Image.LANCZOS))[:, :, 3]
+        is_bg = alpha < 128
+        print(f"  Using alpha channel for background ({int(is_bg.sum())} transparent pixels)")
+    else:
+        # Flood-fill from edges: only border-connected bg-color pixels are background
+        parsed_bg = _parse_bg_color(bg_color)
+        if parsed_bg == "black":
+            lum = 0.2126 * arr[:, :, 0] + 0.7152 * arr[:, :, 1] + 0.0722 * arr[:, :, 2]
+            matches_bg = lum <= bg_threshold
+        elif parsed_bg == "white":
+            lum = 0.2126 * arr[:, :, 0] + 0.7152 * arr[:, :, 1] + 0.0722 * arr[:, :, 2]
+            matches_bg = lum >= (255 - bg_threshold)
+        else:
+            bg_rgb = np.array(parsed_bg, dtype=float)
+            dist = np.sqrt(np.sum((arr - bg_rgb) ** 2, axis=2))
+            matches_bg = dist <= bg_threshold
+        is_bg = _flood_fill_bg(matches_bg, grid_h, grid_w)
+        print(f"  Flood-fill background: {int(is_bg.sum())} pixels removed")
 
-    x_pos = np.tile(np.linspace(0, 1, grid_w), (grid_h, 1))
+    # Extract non-background pixels for clustering
+    fg_mask = ~is_bg
+    fg_pixels = arr[fg_mask].reshape(-1, 3)
 
-    scores = []
-    for name, rgb, zone_center, zone_width in LOGO_COLORS:
-        c = np.array(rgb, dtype=float)
-        color_dist = np.sum((arr - c) ** 2, axis=2)
-        spatial_dist = ((x_pos - zone_center) / zone_width) ** 2
-        scores.append(color_dist + spatial_dist * SPATIAL_WEIGHT)
+    if len(fg_pixels) < 50:
+        print("  Warning: very few foreground pixels found")
+        return [], fit_w_mm, fit_h_mm, grid_w, grid_h
 
-    score_stack = np.stack(scores, axis=0)
-    nearest_idx = np.argmin(score_stack, axis=0)
+    k = min(max_colors, len(fg_pixels))
+    print(f"  Clustering {len(fg_pixels)} foreground pixels into up to {k} colors...")
+    centers, _ = _kmeans(fg_pixels, k)
 
+    # Assign every foreground pixel to nearest cluster center
+    dists = np.sum((arr[:, :, None, :] - centers[None, None, :, :]) ** 2, axis=3)
+    nearest_idx = np.argmin(dists, axis=2)
+
+    # Count pixels per cluster and filter small ones
     results = []
-    for i, (name, rgb, _, _) in enumerate(LOGO_COLORS):
-        mask = (nearest_idx == i) & ~is_bg
-        pixel_count = mask.sum()
+    for i in range(k):
+        cluster_mask = (nearest_idx == i) & fg_mask
+        pixel_count = int(cluster_mask.sum())
         if pixel_count < 50:
             continue
+        rgb = tuple(int(c) for c in centers[i])
+        name = f"Color {len(results) + 1}"
         print(f"  {name} RGB{rgb}: {pixel_count} pixels")
-        results.append((name, rgb, mask))
+        results.append((name, rgb, cluster_mask))
 
     return results, fit_w_mm, fit_h_mm, grid_w, grid_h
 
 
-def mask_to_vector_mesh(mask, grid_w, grid_h, fit_w_mm, fit_h_mm, half_h, tmp_dir):
+def mask_to_grid_mesh(mask, grid_w, grid_h, fit_w_mm, fit_h_mm, half_h):
     """
-    Convert a boolean mask to a vector-traced extruded mesh.
+    Convert a boolean mask to a grid-based extruded mesh.
 
-    1. Save mask as PBM
-    2. Trace with potrace → SVG
-    3. Parse SVG paths → 2D polygons
-    4. Triangulate polygons
-    5. Extrude to 3D mesh
+    Each mask pixel becomes a quad (2 triangles). Adjacent pixels share
+    vertices and edges. The extrusion creates top/bottom faces and side
+    walls along the mask boundary. Robust for any mask shape.
     """
-    pbm_path = tmp_dir / "mask.pbm"
-    svg_path = tmp_dir / "mask.svg"
+    px_w = fit_w_mm / grid_w
+    px_h = fit_h_mm / grid_h
 
-    # Write PBM
-    with pbm_path.open("w") as f:
-        f.write("P1\n")
-        f.write(f"{grid_w} {grid_h}\n")
-        for y in range(grid_h):
-            row = " ".join("1" if mask[y, x] else "0" for x in range(grid_w))
-            f.write(row + "\n")
+    vert_map = {}
+    verts_2d = []
+    tris_2d = []
 
-    # Trace with potrace
-    subprocess.run(
-        ["potrace", str(pbm_path), "--svg", "--flat", "--output", str(svg_path)],
-        check=True,
-        capture_output=True,
-    )
+    def get_vert(gx, gy):
+        key = (gy, gx)
+        if key not in vert_map:
+            vert_map[key] = len(verts_2d)
+            verts_2d.append((gx * px_w - fit_w_mm / 2, gy * px_h - fit_h_mm / 2))
+        return vert_map[key]
 
-    svg_text = svg_path.read_text()
-    pbm_path.unlink(missing_ok=True)
-    svg_path.unlink(missing_ok=True)
+    for y in range(grid_h):
+        for x in range(grid_w):
+            if not mask[y, x]:
+                continue
+            v0 = get_vert(x, y)
+            v1 = get_vert(x + 1, y)
+            v2 = get_vert(x + 1, y + 1)
+            v3 = get_vert(x, y + 1)
+            tris_2d.append((v0, v1, v2))
+            tris_2d.append((v0, v2, v3))
 
-    # Parse SVG → polygon rings (in potrace coordinate space)
-    rings = parse_svg_paths(svg_text)
-    if not rings:
+    if not tris_2d:
         return np.zeros((0, 3)), np.zeros((0, 3), dtype=int)
 
-    # Triangulate
-    verts_2d, tris_2d = triangulate_rings_evenodd(rings)
-    if not verts_2d or not tris_2d:
-        return np.zeros((0, 3)), np.zeros((0, 3), dtype=int)
-
-    # Scale from potrace coords to mm, centered at origin.
-    # parse_svg_paths already applies the SVG group transform (translate + scale),
-    # so coordinates are in pixel space (0..grid_w, 0..grid_h).
-    px_to_mm_x = fit_w_mm / grid_w
-    px_to_mm_y = fit_h_mm / grid_h
-
-    scaled_verts = []
-    for x, y in verts_2d:
-        mm_x = x * px_to_mm_x - fit_w_mm / 2
-        mm_y = y * px_to_mm_y - fit_h_mm / 2
-        scaled_verts.append((mm_x, mm_y))
-
-    # Extrude
-    return extrude_polygon_mesh(scaled_verts, tris_2d, half_h)
+    return extrude_polygon_mesh(verts_2d, tris_2d, half_h)
 
 
 # ── 3MF XML Manipulation ─────────────────────────────────────────────────
@@ -695,11 +701,58 @@ def update_filament_maps(config_path, n_colors):
 # ── Main ──────────────────────────────────────────────────────────────────
 
 
+def parse_args():
+    parser = argparse.ArgumentParser(
+        description="Apply a multi-color logo onto a 3MF card box lid."
+    )
+    parser.add_argument("logo_image", help="Path to logo image (PNG, JPG, etc.)")
+    parser.add_argument(
+        "--base-3mf", default="base lid nologo.3mf",
+        help="Base 3MF file (default: 'base lid nologo.3mf')"
+    )
+    parser.add_argument(
+        "--output", default=None,
+        help="Output 3MF path (default: <logo_stem>_box_top_<timestamp>.3mf)"
+    )
+    parser.add_argument(
+        "--colors", type=int, default=8,
+        help="Max number of colors to extract (default: 8)"
+    )
+    parser.add_argument(
+        "--resolution", type=int, default=8,
+        help="Pixels per mm for mesh grid (default: 8)"
+    )
+    parser.add_argument(
+        "--bg-color", default="black",
+        help="Background color to remove: 'black', 'white', or hex '#RRGGBB' (default: black)"
+    )
+    parser.add_argument(
+        "--bg-threshold", type=int, default=40,
+        help="Background detection threshold (default: 40)"
+    )
+    return parser.parse_args()
+
+
 def main():
+    args = parse_args()
     base_dir = Path(__file__).parent
-    input_3mf = base_dir / INPUT_3MF
-    output_3mf = base_dir / OUTPUT_3MF
-    logo_path = base_dir / LOGO_IMAGE
+
+    logo_path = Path(args.logo_image)
+    if not logo_path.is_absolute():
+        logo_path = base_dir / logo_path
+
+    input_3mf = Path(args.base_3mf)
+    if not input_3mf.is_absolute():
+        input_3mf = base_dir / input_3mf
+
+    if args.output:
+        output_3mf = Path(args.output)
+        if not output_3mf.is_absolute():
+            output_3mf = base_dir / output_3mf
+    else:
+        timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        stem = logo_path.stem
+        output_3mf = base_dir / f"{stem}_box_top_{timestamp}.3mf"
 
     sx_min, sx_max = LID_SURFACE_X_RANGE
     sy_min, sy_max = LID_SURFACE_Y_RANGE
@@ -722,16 +775,31 @@ def main():
 
     print(f"Processing logo ({target_w:.0f}x{target_h:.0f}mm surface)...")
     color_masks, fit_w_mm, fit_h_mm, grid_w, grid_h = extract_color_masks(
-        logo_path, target_w, target_h, TRACE_RESOLUTION
+        logo_path, target_w, target_h, args.resolution, args.colors,
+        args.bg_color, args.bg_threshold
     )
     print(f"  Logo fits: {fit_w_mm:.1f}x{fit_h_mm:.1f}mm, {len(color_masks)} colors")
     print(f"  Grid: {grid_w}x{grid_h} pixels")
 
+    # Sort colors by pixel count descending: base/largest color gets lowest
+    # extruder number. In Bambu Studio, higher extruder IDs win in overlap
+    # regions, so detail colors (smaller areas) get higher extruders.
+    color_masks.sort(key=lambda c: c[2].sum(), reverse=True)
+    print("  Extruder order (base → detail):")
+    for i, (name, rgb, mask) in enumerate(color_masks):
+        print(f"    Extruder {LOGO_EXTRUDER_START + i}: {name} RGB{rgb} ({int(mask.sum())} px)")
+
+    # Save color-reduced preview image
+    preview = np.zeros((grid_h, grid_w, 3), dtype=np.uint8)
+    for name, rgb, mask in color_masks:
+        preview[mask] = rgb
+    preview_path = output_3mf.with_suffix(".png")
+    Image.fromarray(preview).save(preview_path)
+    print(f"  Color preview: {preview_path}")
+
     cx = (sx_min + sx_max) / 2
     cy = (sy_min + sy_max) / 2
     half_h = PART_HEIGHT / 2
-
-    trace_dir = Path(tempfile.mkdtemp(prefix="3mf_trace_"))
 
     object_xmls = []
     components = []
@@ -741,9 +809,9 @@ def main():
         obj_id = NEW_OBJECT_ID_START + i
         extruder = LOGO_EXTRUDER_START + i
 
-        print(f"  Tracing {name} (object {obj_id})...")
-        verts, tris = mask_to_vector_mesh(
-            mask, grid_w, grid_h, fit_w_mm, fit_h_mm, half_h, trace_dir
+        print(f"  Meshing {name} (object {obj_id})...")
+        verts, tris = mask_to_grid_mesh(
+            mask, grid_w, grid_h, fit_w_mm, fit_h_mm, half_h
         )
 
         if len(tris) == 0:
@@ -788,7 +856,6 @@ def main():
 
     shutil.rmtree(repack_dir)
     shutil.rmtree(tmp_dir)
-    shutil.rmtree(trace_dir)
     print(f"\nDone! Output: {output_3mf}")
     print("Open in Bambu Studio and assign AMS filaments to each color part.")
 
